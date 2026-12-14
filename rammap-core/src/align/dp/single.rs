@@ -6,6 +6,9 @@ use core::arch::aarch64::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
+#[cfg(loongarch_simd)]
+use crate::align::loongarch::*;
+
 #[cfg(target_arch = "wasm32")]
 use super::common::simd_compat::*;
 
@@ -332,9 +335,10 @@ pub(super) unsafe fn extend_single_affine_neon_impl(
 //   extend_single_affine2_impl    → target_feature("sse2"),    emulated helpers
 //   extend_single_affine41_impl   → target_feature("sse4.1"),  native intrinsics
 //   extend_single_affine_wasm_impl → target_feature("simd128"), native intrinsics
+//   extend_single_affine_lsx_impl → target_feature("lsx"),     native intrinsics
 // Runtime dispatch selects among them in the parent function.
 
-#[cfg(any(target_arch = "x86_64", target_arch = "wasm32"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "wasm32", loongarch_simd))]
 macro_rules! extend_single_affine_impl {
     ($fn_name:ident, $max_epi8:path, $is_sse41:expr, $target_feat:tt) => {
         #[target_feature(enable = $target_feat)]
@@ -626,15 +630,17 @@ extend_single_affine_impl!(extend_single_affine2_impl, sse2_max_epi8, false, "ss
 extend_single_affine_impl!(extend_single_affine41_impl, _mm_max_epi8, true, "sse4.1");
 #[cfg(target_arch = "wasm32")]
 extend_single_affine_impl!(extend_single_affine_wasm_impl, _mm_max_epi8, true, "simd128");
+#[cfg(loongarch_simd)]
+extend_single_affine_impl!(extend_single_affine_lsx_impl, _mm_max_epi8, true, "lsx");
 
 // ============================================================================
 // AVX2 Implementation - Single-Affine Alignment
 // ============================================================================
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", loongarch_simd))]
 macro_rules! extend_single_affine_avx2_impl {
-    ($fn_name:ident) => {
-        #[target_feature(enable = "avx2")]
+    ($fn_name:ident, $target_feat:tt) => {
+        #[target_feature(enable = $target_feat)]
         pub(super) unsafe fn $fn_name(
             qseq: &[u8],
             tseq: &[u8],
@@ -944,7 +950,9 @@ macro_rules! extend_single_affine_avx2_impl {
 }
 
 #[cfg(target_arch = "x86_64")]
-extend_single_affine_avx2_impl!(extend_single_affine_avx2_fn);
+extend_single_affine_avx2_impl!(extend_single_affine_avx2_fn, "avx2");
+#[cfg(loongarch_simd)]
+extend_single_affine_avx2_impl!(extend_single_affine_lasx_fn, "lasx");
 
 // ============================================================================
 // AVX512 Implementation - Single-Affine Alignment
@@ -1275,7 +1283,7 @@ extend_single_affine_avx512_impl!(extend_single_affine_avx512_fn);
 /// Single-affine gap penalty extension alignment
 ///
 /// Performs semi-global alignment with single-affine gap penalties.
-/// AVX-512/AVX2/SSE on x86_64, NEON on aarch64, SIMD128 on wasm32, the scalar kernel
+/// AVX-512/AVX2/SSE on x86_64, NEON on aarch64, LASX/LSX on loongarch64, SIMD128 on wasm32, the scalar kernel
 /// elsewhere; all produce identical results.
 ///
 /// # Arguments
@@ -1325,6 +1333,17 @@ pub fn extend_single_affine(
             unsafe { extend_single_affine41_impl(qseq, tseq, alphabet_size, score_matrix, gap_open, gap_extend, bandwidth, z_drop, end_bonus, flags, result); }
         } else {
             unsafe { extend_single_affine2_impl(qseq, tseq, alphabet_size, score_matrix, gap_open, gap_extend, bandwidth, z_drop, end_bonus, flags, result); }
+        }
+    }
+
+    #[cfg(loongarch_simd)]
+    {
+        if super::use_lasx() {
+            unsafe { extend_single_affine_lasx_fn(qseq, tseq, alphabet_size, score_matrix, gap_open, gap_extend, bandwidth, z_drop, end_bonus, flags, result); }
+            return;
+        } else if super::use_lsx() {
+            unsafe { extend_single_affine_lsx_impl(qseq, tseq, alphabet_size, score_matrix, gap_open, gap_extend, bandwidth, z_drop, end_bonus, flags, result); }
+            return;
         }
     }
 

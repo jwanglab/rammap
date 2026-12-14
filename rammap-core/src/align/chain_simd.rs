@@ -1,4 +1,5 @@
-//! SIMD-optimized chaining for x86_64 (AVX2), aarch64 (NEON), and wasm32 (SIMD128).
+//! SIMD-optimized chaining for x86_64 (AVX2), aarch64 (NEON), loongarch64 (LASX, LSX),
+//! and wasm32 (SIMD128). LoongArch builds the AVX2 and SSE kernels through `align::loongarch`.
 //!
 //! Two-phase approach:
 //! - Phase 1 (SIMD): Batch-compute chain scores for all predecessors using SIMD
@@ -10,11 +11,17 @@
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
+#[cfg(loongarch_simd)]
+use crate::align::loongarch::*;
+
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 
 #[cfg(target_arch = "wasm32")]
 use std::arch::wasm32::*;
+
+#[cfg(loongarch_simd)]
+pub(crate) use self::{chain_anchors_avx2 as chain_anchors_lasx, chain_anchors_sse as chain_anchors_lsx};
 
 use crate::align::chain::{chain_backtrack, compute_chain_score, fast_log2};
 use crate::align::map::{ChainingParams, ChainingBuffers};
@@ -24,8 +31,9 @@ use crate::align::sort::radix_sort_128x;
 /// Vectorized fast_log2 for 8 floats (AVX2).
 /// Matches the scalar `fast_log2` exactly (same polynomial, same rounding).
 /// MUST NOT use FMA — use explicit mul+add to match scalar rounding.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[cfg(any(target_arch = "x86_64", loongarch_simd))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+#[cfg_attr(loongarch_simd, target_feature(enable = "lasx"))]
 #[inline]
 unsafe fn simd_fast_log2_avx2(x: __m256) -> __m256 {
     let z = _mm256_castps_si256(x);
@@ -57,8 +65,9 @@ unsafe fn simd_fast_log2_avx2(x: __m256) -> __m256 {
 
 /// Batch-compute chain scores for predecessors j in [start, end) against anchor i.
 /// Writes scores to sc_buf[start..end]. Invalid pairs get i32::MIN.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[cfg(any(target_arch = "x86_64", loongarch_simd))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+#[cfg_attr(loongarch_simd, target_feature(enable = "lasx"))]
 unsafe fn compute_chain_scores_batch_avx2(
     qi: i32,
     ri: i32,
@@ -236,8 +245,9 @@ unsafe fn compute_chain_scores_batch_avx2(
 /// AVX2 SIMD-optimized chaining.
 /// Phase 1: Batch-compute scores with SIMD. Phase 2: Scalar skip/visited logic.
 /// Produces bit-exact output matching `chain_anchors_scalar`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[cfg(any(target_arch = "x86_64", loongarch_simd))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+#[cfg_attr(loongarch_simd, target_feature(enable = "lasx"))]
 pub(crate) unsafe fn chain_anchors_avx2(
     opt: &ChainingParams,
     max_dist_x: i32,
@@ -495,8 +505,9 @@ pub(crate) unsafe fn chain_anchors_avx2(
 // =============================================================================
 
 /// Vectorized fast_log2 for 4 floats (SSE2).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
+#[cfg(any(target_arch = "x86_64", loongarch_simd))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+#[cfg_attr(loongarch_simd, target_feature(enable = "lsx"))]
 #[inline]
 unsafe fn simd_fast_log2_sse(x: __m128) -> __m128 {
     let z = _mm_castps_si128(x);
@@ -538,8 +549,9 @@ unsafe fn sse2_min_epi32(a: __m128i, b: __m128i) -> __m128i {
 }
 
 /// Batch-compute chain scores for 4 predecessors at a time (SSE2).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
+#[cfg(any(target_arch = "x86_64", loongarch_simd))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+#[cfg_attr(loongarch_simd, target_feature(enable = "lsx"))]
 unsafe fn compute_chain_scores_batch_sse(
     qi: i32, ri: i32, rid_strand_i: u32,
     soa_ref_pos: &[i32], soa_query_pos: &[i32],
@@ -647,8 +659,9 @@ unsafe fn compute_chain_scores_batch_sse(
 }}
 
 /// SSE2 SIMD-optimized chaining — 4-wide, for x86_64 CPUs without AVX2.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
+#[cfg(any(target_arch = "x86_64", loongarch_simd))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+#[cfg_attr(loongarch_simd, target_feature(enable = "lsx"))]
 pub(crate) unsafe fn chain_anchors_sse(
     opt: &ChainingParams,
     max_dist_x: i32,
@@ -2029,15 +2042,84 @@ pub(crate) unsafe fn chain_anchors_wasm(
     (u2, b2)
 }}
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "x86_64", loongarch_simd)))]
 mod tests {
     use super::*;
     use crate::align::chain::{chain_anchors_scalar, fast_log2};
     use crate::align::map::ChainingParams;
 
+    /// Whether this CPU can run the 256-bit kernels (AVX2 / LASX).
+    fn has_wide_simd() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return is_x86_feature_detected!("avx2");
+        #[cfg(loongarch_simd)]
+        return std::arch::is_loongarch_feature_detected!("lasx");
+    }
+
+    /// Whether this CPU can run the 128-bit kernels (SSE2 / LSX).
+    fn has_narrow_simd() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return true;
+        #[cfg(loongarch_simd)]
+        return std::arch::is_loongarch_feature_detected!("lsx");
+    }
+
+    #[test]
+    fn test_chain_simd_vs_scalar_randomized() {
+        let mut state = 0xc4a1_5eedu64;
+        let mut below = |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        for case in 0..300 {
+            let mut anchors: Vec<Minimizer> = Vec::new();
+            for _ in 0..1 + below(4) {
+                // a noisy diagonal on one of three (target, strand) pairs
+                let rid = below(3) << 32;
+                let (mut r, mut q) = (below(5000), below(5000));
+                for _ in 0..below(250) {
+                    r += below(60);
+                    q += if below(10) == 0 { below(400) } else { below(60) };
+                    anchors.push(Minimizer { x: rid | r, y: (10 + below(10)) << 32 | q });
+                }
+            }
+            anchors.sort_by_key(|a| (a.x, a.y));
+            let dist = [500, 5000][case % 2];
+            let opt = ChainingParams {
+                min_cnt: 1 + below(3) as i32,
+                min_chain_score: 10,
+                max_gap: dist,
+                max_gap_ref: -1,
+                max_dist_x: dist,
+                max_dist_y: dist,
+                bandwidth: 500,
+                bandwidth_long: 500,
+                max_chain_skip: 25,
+                max_chain_iter: [50, 5000][case / 2 % 2],
+                chn_pen_gap: [0.12, 0.5][case / 4 % 2],
+                chn_pen_skip: [0.0, 0.05][case / 8 % 2],
+                chain_gap_scale: 0.8,
+                rmq_rescue_size: 1000,
+                rmq_rescue_ratio: 0.1,
+                rmq_inner_dist: 1000,
+                rmq_size_cap: 100000,
+            };
+            let key = |(u, b): (Vec<u64>, Vec<Minimizer>)| (u, b.iter().map(|m| (m.x, m.y)).collect::<Vec<_>>());
+            let scalar = key(chain_anchors_scalar(&opt, false, 1, dist, dist, &mut anchors.clone(), &mut ChainingBuffers::new()));
+            if has_narrow_simd() {
+                let simd = unsafe { chain_anchors_sse(&opt, dist, dist, &mut anchors.clone(), &mut ChainingBuffers::new()) };
+                assert_eq!(key(simd), scalar, "128-bit kernel, case {case}");
+            }
+            if has_wide_simd() {
+                let simd = unsafe { chain_anchors_avx2(&opt, dist, dist, &mut anchors.clone(), &mut ChainingBuffers::new()) };
+                assert_eq!(key(simd), scalar, "256-bit kernel, case {case}");
+            }
+        }
+    }
+
     #[test]
     fn test_simd_log2_vs_scalar() {
-        if !is_x86_feature_detected!("avx2") {
+        if !has_wide_simd() {
             return;
         }
         let test_values: Vec<f32> = vec![
@@ -2074,7 +2156,7 @@ mod tests {
 
     #[test]
     fn test_chain_simd_vs_scalar_synthetic() {
-        if !is_x86_feature_detected!("avx2") {
+        if !has_wide_simd() {
             return;
         }
 
@@ -2173,7 +2255,7 @@ mod tests {
 
     #[test]
     fn test_chain_simd_larger_window() {
-        if !is_x86_feature_detected!("avx2") {
+        if !has_wide_simd() {
             return;
         }
 
@@ -2235,7 +2317,7 @@ mod tests {
         // Tests the --max-chain-skip=0 fast path (no skip heuristic).
         // This produces DIFFERENT output from the skip path, so we just verify
         // it runs without panics and produces valid chains.
-        if !is_x86_feature_detected!("avx2") {
+        if !has_wide_simd() {
             return;
         }
 

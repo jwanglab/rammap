@@ -28,7 +28,7 @@ pub mod chain;
 pub(crate) mod env_flags;
 pub mod chain_simple;
 pub mod chain_rmq;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "wasm32"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "wasm32", loongarch_simd))]
 pub(crate) mod chain_simd;
 pub mod dp;
 pub mod extend;
@@ -37,6 +37,8 @@ pub mod index_bucket;
 pub mod index;
 pub mod jump;
 pub mod junc;
+#[cfg(loongarch_simd)]
+pub(crate) mod loongarch;
 pub mod map;
 pub mod pair;
 pub mod pipeline;

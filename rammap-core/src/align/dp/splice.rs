@@ -3,6 +3,9 @@
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
+#[cfg(loongarch_simd)]
+use crate::align::loongarch::*;
+
 #[cfg(target_arch = "wasm32")]
 use super::common::simd_compat::*;
 
@@ -87,6 +90,17 @@ pub fn extend_splice(
         }
     }
 
+    #[cfg(loongarch_simd)]
+    {
+        if super::use_lasx() {
+            unsafe { extend_splice_lasx_fn(qseq, tseq, alphabet_size, score_matrix, gap_open, gap_extend, gap_open2, noncanon_penalty, z_drop, end_bonus, junc_bonus, junc_pen, flags, junc, result); }
+            return;
+        } else if super::use_lsx() {
+            unsafe { extend_splice_lsx_impl(qseq, tseq, alphabet_size, score_matrix, gap_open, gap_extend, gap_open2, noncanon_penalty, z_drop, end_bonus, junc_bonus, junc_pen, flags, junc, result); }
+            return;
+        }
+    }
+
     #[cfg(target_arch = "aarch64")]
     unsafe {
         extend_splice_neon_impl(qseq, tseq, alphabet_size, score_matrix, gap_open, gap_extend, gap_open2, noncanon_penalty, z_drop, end_bonus, junc_bonus, junc_pen, flags, junc, result);
@@ -115,7 +129,7 @@ pub fn extend_splice(
 // - blend: SSE2 uses and/andnot/or pattern, SSE4.1 uses _mm_blendv_epi8
 // Both variants require only SSE2 target_feature (SSE4.1 is detected at runtime).
 
-#[cfg(any(target_arch = "x86_64", target_arch = "wasm32"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "wasm32", loongarch_simd))]
 macro_rules! extend_splice_impl {
     ($fn_name:ident, $max_epi8:path, $is_sse41:expr, $target_feat:tt) => {
         #[target_feature(enable = $target_feat)]
@@ -822,15 +836,17 @@ extend_splice_impl!(extend_splice2_impl, sse2_max_epi8, false, "sse2");
 extend_splice_impl!(extend_splice41_impl, _mm_max_epi8, true, "sse4.1");
 #[cfg(target_arch = "wasm32")]
 extend_splice_impl!(extend_splice_wasm_impl, _mm_max_epi8, true, "simd128");
+#[cfg(loongarch_simd)]
+extend_splice_impl!(extend_splice_lsx_impl, _mm_max_epi8, true, "lsx");
 
 // ============================================================================
 // AVX2 Implementation - Splice-Aware Alignment
 // ============================================================================
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", loongarch_simd))]
 macro_rules! extend_splice_avx2_impl {
-    ($fn_name:ident) => {
-        #[target_feature(enable = "avx2")]
+    ($fn_name:ident, $target_feat:tt) => {
+        #[target_feature(enable = $target_feat)]
         pub(super) unsafe fn $fn_name(
             qseq: &[u8],
             tseq: &[u8],
@@ -1516,7 +1532,9 @@ macro_rules! extend_splice_avx2_impl {
 }
 
 #[cfg(target_arch = "x86_64")]
-extend_splice_avx2_impl!(extend_splice_avx2_fn);
+extend_splice_avx2_impl!(extend_splice_avx2_fn, "avx2");
+#[cfg(loongarch_simd)]
+extend_splice_avx2_impl!(extend_splice_lasx_fn, "lasx");
 
 // ============================================================================
 // AVX512 Implementation - Splice Alignment

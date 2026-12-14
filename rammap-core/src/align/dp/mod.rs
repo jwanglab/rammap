@@ -1,12 +1,13 @@
 //! Dynamic-programming kernels
 //!
 //! Provides three kernel types — single-affine, dual-affine, and splice-aware — each
-//! with SIMD specializations for SSE2, AVX2, AVX512BW, NEON, WASM SIMD128, and a
+//! with SIMD specializations for SSE2, AVX2, AVX512BW, NEON, LSX, LASX, WASM SIMD128, and a
 //! scalar fallback. The public entry points are `extend_single_affine`,
 //! `extend_dual_affine`, and `extend_splice`; each dispatches to the best available
 //! SIMD variant at runtime, optionally capped per-preset (e.g., `sr`/`ava-*` cap
 //! at AVX2 to avoid AVX-512 license throttling). Override-able via env vars:
-//! `RAMMAP_FORCE_SCALAR`, `RAMMAP_FORCE_SSE`, `RAMMAP_FORCE_AVX2`, `RAMMAP_FORCE_AVX512`.
+//! `RAMMAP_FORCE_SCALAR`, `RAMMAP_FORCE_SSE`, `RAMMAP_FORCE_AVX2`, `RAMMAP_FORCE_AVX512`,
+//! `RAMMAP_FORCE_LSX`.
 //!
 //! All kernels return a `DpResult` containing the alignment score, the query/target
 //! end positions, the number of columns computed, and an optional CIGAR. Callers in
@@ -98,7 +99,7 @@ pub(crate) fn dp_cache_cap_bytes() -> usize {
     bytes
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", loongarch_simd))]
 #[inline]
 fn simd_cap() -> SimdCap {
     match SIMD_CAP.load(Ordering::Relaxed) {
@@ -132,6 +133,24 @@ pub fn use_avx2() -> bool {
     if *FORCE_SSE { return false; }
     if matches!(simd_cap(), SimdCap::Sse | SimdCap::Scalar) { return false; }
     is_x86_feature_detected!("avx2")
+}
+
+/// LASX (256-bit) kernels: the LoongArch counterpart of [`use_avx2`].
+#[cfg(loongarch_simd)]
+#[inline]
+pub fn use_lasx() -> bool {
+    use crate::align::env_flags::*;
+    if *FORCE_SCALAR { return false; }
+    if *FORCE_LSX { return false; }
+    if matches!(simd_cap(), SimdCap::Sse | SimdCap::Scalar) { return false; }
+    std::arch::is_loongarch_feature_detected!("lasx")
+}
+
+/// LSX (128-bit) kernels. LoongArch cores without LSX use the scalar kernels.
+#[cfg(loongarch_simd)]
+#[inline]
+pub fn use_lsx() -> bool {
+    !*crate::align::env_flags::FORCE_SCALAR && std::arch::is_loongarch_feature_detected!("lsx")
 }
 
 // Re-export public API from common
@@ -169,6 +188,8 @@ mod tests {
     use super::dual::{extend_dual_affine2_impl, extend_dual_affine41_impl, extend_dual_affine_avx2_fn, extend_dual_affine_avx512_fn};
     #[cfg(target_arch = "aarch64")]
     use super::dual::extend_dual_affine_neon_impl;
+    #[cfg(loongarch_simd)]
+    use super::{single::{extend_single_affine_lasx_fn, extend_single_affine_lsx_impl}, dual::extend_dual_affine_lsx_impl, splice::extend_splice_lsx_impl};
 
     #[test]
     fn test_dp_cache_cap_setter() {
@@ -403,7 +424,7 @@ mod tests {
         let mut ez_scalar = DpResult::default();
         extend_dual_affine_scalar(&qseq, &tseq, alphabet_size, &score_matrix, gap_open as i32, gap_extend as i32, gap_open2 as i32, gap_extend2 as i32, -1, -1, 0, 0, &mut ez_scalar);
 
-        // Run SIMD directly (NEON on aarch64, SSE2 on x86_64)
+        // Run SIMD directly (NEON on aarch64, SSE2 on x86_64), elsewhere whatever is dispatched
         let mut ez_simd = DpResult::default();
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -413,6 +434,8 @@ mod tests {
         unsafe {
             extend_dual_affine2_impl(&qseq, &tseq, alphabet_size, &score_matrix, gap_open, gap_extend, gap_open2, gap_extend2, bandwidth, z_drop, 0, flags, &mut ez_simd);
         }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        extend_dual_affine(&qseq, &tseq, alphabet_size, &score_matrix, gap_open, gap_extend, gap_open2, gap_extend2, bandwidth, z_drop, 0, flags, &mut ez_simd);
 
         println!("=== SIMD vs Scalar Dual-Affine Comparison ===");
         println!("Scalar: score={}, cigar_len={}", ez_scalar.score, ez_scalar.cigar.len());
@@ -490,6 +513,8 @@ mod tests {
         unsafe {
             extend_dual_affine2_impl(&qseq, &tseq, alphabet_size, &score_matrix, 4, 2, 24, 1, 50, -1, 0, APPROX_MAX | RIGHT_ALIGN, &mut ez_simd);
         }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        extend_dual_affine(&qseq, &tseq, alphabet_size, &score_matrix, 4, 2, 24, 1, 50, -1, 0, APPROX_MAX | RIGHT_ALIGN, &mut ez_simd);
 
         println!("=== Small Test (10 vs 5 bp) ===");
         println!("Scalar: score={}", ez_scalar.score);
@@ -743,6 +768,9 @@ mod tests {
                 extend_dual_affine2_impl(&qseq, &tseq, alphabet_size, &score_matrix, 4, 2, 24, 1, 100, -1, 0,
                     APPROX_MAX | RIGHT_ALIGN, &mut ez_simd);
             }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            extend_dual_affine(&qseq, &tseq, alphabet_size, &score_matrix, 4, 2, 24, 1, 100, -1, 0,
+                    APPROX_MAX | RIGHT_ALIGN, &mut ez_simd);
 
             println!("Size {}x{}: scalar={}, simd={}", qlen, tlen, ez_scalar.score, ez_simd.score);
             assert_eq!(ez_scalar.score, ez_simd.score,
@@ -1101,6 +1129,13 @@ mod tests {
             extend_dual_affine_scalar(&q, &t, 5, &mat, 4, 2, 24, 1, bw, zdrop, end_bonus, flags, &mut scalar);
             let ctx = format!("case {case} qlen={} tlen={} flags={flags:#x} bw={bw} zdrop={zdrop} eb={end_bonus}", q.len(), t.len());
             mismatches.check(&ctx, &scalar, &simd);
+            // The dispatcher prefers LASX, so cover LSX explicitly
+            #[cfg(loongarch_simd)]
+            if std::arch::is_loongarch_feature_detected!("lsx") {
+                let mut lsx = DpResult::default();
+                unsafe { extend_dual_affine_lsx_impl(&q, &t, 5, &mat, 4, 2, 24, 1, bw, zdrop, end_bonus, flags, &mut lsx); }
+                mismatches.check(&format!("lsx {ctx}"), &scalar, &lsx);
+            }
         }
         mismatches.finish(n);
     }
@@ -1131,6 +1166,13 @@ mod tests {
             extend_splice_scalar(&q, &t, 5, &mat, 2, 1, 32, 9, zdrop, end_bonus, 0, 0, flags, None, &mut scalar);
             let ctx = format!("case {case} qlen={} tlen={} flags={flags:#x} zdrop={zdrop} eb={end_bonus}", q.len(), t.len());
             mismatches.check(&ctx, &scalar, &simd);
+            // The dispatcher prefers LASX, so cover LSX explicitly
+            #[cfg(loongarch_simd)]
+            if std::arch::is_loongarch_feature_detected!("lsx") {
+                let mut lsx = DpResult::default();
+                unsafe { extend_splice_lsx_impl(&q, &t, 5, &mat, 2, 1, 32, 9, zdrop, end_bonus, 0, 0, flags, None, &mut lsx); }
+                mismatches.check(&format!("lsx {ctx}"), &scalar, &lsx);
+            }
         }
         mismatches.finish(n);
     }
@@ -1160,7 +1202,20 @@ mod tests {
                 out.push(("avx512", r));
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(loongarch_simd)]
+        unsafe {
+            if std::arch::is_loongarch_feature_detected!("lsx") {
+                let mut r = DpResult::default();
+                extend_single_affine_lsx_impl(q, t, 5, mat, go, ge, bw, zdrop, end_bonus, flags, &mut r);
+                out.push(("lsx", r));
+            }
+            if std::arch::is_loongarch_feature_detected!("lasx") {
+                let mut r = DpResult::default();
+                extend_single_affine_lasx_fn(q, t, 5, mat, go, ge, bw, zdrop, end_bonus, flags, &mut r);
+                out.push(("lasx", r));
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", loongarch_simd)))]
         {
             let mut r = DpResult::default();
             extend_single_affine(q, t, 5, mat, go, ge, bw, zdrop, end_bonus, flags, &mut r);

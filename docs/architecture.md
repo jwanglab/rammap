@@ -45,7 +45,8 @@ src/
     seed.rs           # Seed collection: index lookup, occurrence filtering, heap mode
     map.rs            # Mapping orchestration: MapOptions, MapContext, map_query()
     chain.rs          # Standard DP chaining (O(n^2) with skip limits)
-    chain_simd.rs     # SIMD chaining: AVX2 (8-wide) + NEON (4-wide) + WASM SIMD128
+    chain_simd.rs     # SIMD chaining: AVX2/LASX (8-wide) + NEON/LSX (4-wide) + WASM SIMD128
+    loongarch.rs      # LSX/LASX compat layer (SSE/AVX2 intrinsic names)
     chain_rmq.rs      # RMQ-accelerated chaining (arena treap, O(log n))
     chain_simple.rs   # Greedy chain scoring (simple/fast)
     filter.rs         # Parent assignment + secondary filtering
@@ -54,9 +55,9 @@ src/
     dp/               # SIMD DP engine (split by algorithm)
       mod.rs          # Re-exports public API, tests (SIMD concordance)
       common.rs       # Types (DpResult), constants, flags, memory mgmt, traceback
-      single.rs       # Single-affine gap: SSE2/4.1/AVX2/AVX512/NEON/WASM/scalar
-      dual.rs         # Dual-affine gap: SSE2/4.1/AVX2/AVX512/NEON/WASM/scalar
-      splice.rs       # Splice-aware: SSE2/4.1/AVX2/AVX512/NEON/WASM/scalar
+      single.rs       # Single-affine gap: SSE2/4.1/AVX2/AVX512/NEON/LSX/LASX/WASM/scalar
+      dual.rs         # Dual-affine gap: SSE2/4.1/AVX2/AVX512/NEON/LSX/LASX/WASM/scalar
+      splice.rs       # Splice-aware: SSE2/4.1/AVX2/AVX512/NEON/LSX/LASX/WASM/scalar
       lw.rs           # Lightweight i16 Smith-Waterman + global NW alignment
 
     pipeline.rs       # End-to-end pipeline: process_query, format_output, MAPQ, PE
@@ -406,7 +407,7 @@ score[i] = max(
 
 ### dp/ — SIMD Dynamic Programming
 
-**Purpose**: SIMD-accelerated banded DP alignment. Three algorithm variants across six platform targets (SSE2, SSE4.1, AVX2, AVX512BW, NEON, WASM SIMD128) plus scalar fallback. Split into sub-modules by algorithm:
+**Purpose**: SIMD-accelerated banded DP alignment. Three algorithm variants across eight platform targets (SSE2, SSE4.1, AVX2, AVX512BW, NEON, LSX, LASX, WASM SIMD128) plus scalar fallback. Split into sub-modules by algorithm:
 
 | Module | Contents |
 |--------|---------|
@@ -972,6 +973,8 @@ Adjustments:
 | x86\_64 SSE4.1 | `__m128i` | 16 lanes | Runtime `is_x86_feature_detected!("sse4.1")` |
 | x86\_64 SSE2 | `__m128i` | 16 lanes | Fallback (always available on x86\_64) |
 | aarch64 NEON | `uint8x16_t` | 16 lanes | Compile-time `#[cfg(target_arch = "aarch64")]` |
+| loongarch64 LASX | `m256i` | 32 lanes | Runtime `is_loongarch_feature_detected!("lasx")` |
+| loongarch64 LSX | `m128i` | 16 lanes | Runtime `is_loongarch_feature_detected!("lsx")` |
 | wasm32 SIMD128 | `v128` | 16 lanes | Compile-time `#[cfg(target_feature = "simd128")]` |
 | Scalar | `i32` arrays | 1 | Fallback for any platform |
 
@@ -981,6 +984,8 @@ Adjustments:
 |----------|-------|----------|
 | x86\_64 AVX2 | 8 predecessors/iter | Runtime `is_x86_feature_detected!("avx2")` |
 | aarch64 NEON | 4 predecessors/iter | Compile-time `#[cfg(target_arch = "aarch64")]` |
+| loongarch64 LASX | 8 predecessors/iter | Runtime `is_loongarch_feature_detected!("lasx")` |
+| loongarch64 LSX | 4 predecessors/iter | Runtime `is_loongarch_feature_detected!("lsx")` |
 | Scalar | 1 predecessor/iter | Fallback |
 
 ### SSE2/SSE4.1 Macro Unification
@@ -1010,6 +1015,13 @@ Each macro is instantiated for SSE2, SSE4.1, and WASM within the same file. AVX2
 
 **Compile-time dispatch**: `$is_sse41` is a `bool` constant — compiler eliminates dead branches via constant folding.
 
+### LoongArch LSX/LASX
+
+`align/loongarch.rs` maps the SSE and AVX2 intrinsic names the kernels use to LSX and LASX, as the WASM layer in `dp/common.rs` does for SIMD128. The SSE macros are then instantiated as the LSX kernels and the AVX2 macros as the LASX kernels, and `chain_simd.rs` builds its SSE/AVX2 functions the same way.
+
+- `core::arch::loongarch64` is stable since Rust 1.101. `build.rs` sets `cfg(loongarch_simd)` for such compilers; older ones build the scalar kernels.
+- LASX is preferred over LSX. `RAMMAP_FORCE_LSX=1` caps the width at 128 bits and `RAMMAP_FORCE_SCALAR=1` selects the scalar kernels.
+
 ### NEON Kept Separate
 
 NEON implementations are NOT unified with SSE via macros due to structural differences:
@@ -1035,6 +1047,10 @@ pub fn extend_dual_affine(...) {
     }
     #[cfg(target_arch = "aarch64")]
         return ..._neon(...);                         // 16 lanes
+    #[cfg(loongarch_simd)] {
+        if lasx       { return ..._lasx(...); }      // 32 lanes
+        if lsx        { return ..._lsx(...); }       // 16 lanes
+    }
     #[cfg(target_arch = "wasm32")]
         return ..._wasm(...);                         // 16 lanes
     ..._scalar(...)                                   // 1 lane
@@ -1197,6 +1213,8 @@ All `unsafe` code is confined to SIMD kernels and parallel sort:
 | `dp/lw.rs` | ~5 | SIMD intrinsics for lightweight alignment |
 | `chain_simd.rs` | ~15 | AVX2 + NEON chaining kernels with SIMD intrinsics |
 | `chain.rs` | 2 | Dispatch calls to `chain_anchors_avx2` / `chain_anchors_neon` |
+| `loongarch.rs` | ~100 | LSX/LASX wrappers behind the SSE/AVX2 names |
+| `index_bucket.rs` | 3 | Prefetch hints (x86\_64, loongarch64) |
 | `sort.rs` | 1 | `from_raw_parts_mut` for parallel non-overlapping mutable slice access in `radix_sort_pair` |
 
 **Zero unsafe** in all other files: `dp/mod.rs`, `extend.rs`, `pipeline.rs`, `map.rs`,
