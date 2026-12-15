@@ -3,6 +3,9 @@
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
+#[cfg(loongarch_simd)]
+use crate::align::loongarch::*;
+
 #[cfg(target_arch = "wasm32")]
 use super::common::simd_compat::*;
 
@@ -72,12 +75,16 @@ pub fn extend_dual_affine(
     if *crate::align::env_flags::FORCE_SCALAR {
         // Compare mode: run both SIMD and scalar, report differences
         if *crate::align::env_flags::COMPARE_SCALAR {
-            // only mutated by the x86_64 SIMD call below; on other targets `mut` is unused
-            #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+            // only mutated by the SIMD calls below; on other targets `mut` is unused
+            #[cfg_attr(not(any(target_arch = "x86_64", loongarch_simd)), allow(unused_mut))]
             let mut ez_simd = DpResult::default();
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 extend_dual_affine2_impl(qseq, tseq, alphabet_size, score_matrix, gap_open, gap_extend, gap_open2, gap_extend2, bandwidth, z_drop, end_bonus, flags, &mut ez_simd);
+            }
+            #[cfg(loongarch_simd)]
+            if std::arch::is_loongarch_feature_detected!("lsx") {
+                unsafe { extend_dual_affine_lsx_impl(qseq, tseq, alphabet_size, score_matrix, gap_open, gap_extend, gap_open2, gap_extend2, bandwidth, z_drop, end_bonus, flags, &mut ez_simd); }
             }
             extend_dual_affine_scalar(qseq, tseq, alphabet_size, score_matrix, gap_open as i32, gap_extend as i32, gap_open2 as i32, gap_extend2 as i32, bandwidth, z_drop, end_bonus, flags, result);
             if result.score != ez_simd.score || result.max_query_end_score != ez_simd.max_query_end_score || result.max != ez_simd.max
@@ -118,6 +125,17 @@ pub fn extend_dual_affine(
             unsafe { extend_dual_affine41_impl(qseq, tseq, alphabet_size, score_matrix, gap_open, gap_extend, gap_open2, gap_extend2, bandwidth, z_drop, end_bonus, flags, result); }
         } else {
             unsafe { extend_dual_affine2_impl(qseq, tseq, alphabet_size, score_matrix, gap_open, gap_extend, gap_open2, gap_extend2, bandwidth, z_drop, end_bonus, flags, result); }
+        }
+    }
+
+    #[cfg(loongarch_simd)]
+    {
+        if super::use_lasx() {
+            unsafe { extend_dual_affine_lasx_fn(qseq, tseq, alphabet_size, score_matrix, gap_open, gap_extend, gap_open2, gap_extend2, bandwidth, z_drop, end_bonus, flags, result); }
+            return;
+        } else if super::use_lsx() {
+            unsafe { extend_dual_affine_lsx_impl(qseq, tseq, alphabet_size, score_matrix, gap_open, gap_extend, gap_open2, gap_extend2, bandwidth, z_drop, end_bonus, flags, result); }
+            return;
         }
     }
 
@@ -750,7 +768,7 @@ pub(super) unsafe fn extend_dual_affine_neon_impl(
 // - blend: SSE2 uses and/andnot/or pattern, SSE4.1 uses _mm_blendv_epi8
 // Both variants require only SSE2 target_feature (SSE4.1 is detected at runtime).
 
-#[cfg(any(target_arch = "x86_64", target_arch = "wasm32"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "wasm32", loongarch_simd))]
 macro_rules! extend_dual_affine_impl {
     ($fn_name:ident, $max_epi8:path, $min_epi8:path, $is_sse41:expr, $target_feat:tt) => {
         #[target_feature(enable = $target_feat)]
@@ -1373,11 +1391,13 @@ extend_dual_affine_impl!(extend_dual_affine2_impl, sse2_max_epi8, sse2_min_epi8,
 extend_dual_affine_impl!(extend_dual_affine41_impl, _mm_max_epi8, _mm_min_epi8, true, "sse4.1");
 #[cfg(target_arch = "wasm32")]
 extend_dual_affine_impl!(extend_dual_affine_wasm_impl, _mm_max_epi8, _mm_min_epi8, true, "simd128");
+#[cfg(loongarch_simd)]
+extend_dual_affine_impl!(extend_dual_affine_lsx_impl, _mm_max_epi8, _mm_min_epi8, true, "lsx");
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", loongarch_simd))]
 macro_rules! extend_dual_affine_avx2_impl {
-    ($fn_name:ident) => {
-        #[target_feature(enable = "avx2")]
+    ($fn_name:ident, $target_feat:tt) => {
+        #[target_feature(enable = $target_feat)]
         pub(super) unsafe fn $fn_name(
             qseq: &[u8],
             tseq: &[u8],
@@ -1975,7 +1995,9 @@ macro_rules! extend_dual_affine_avx2_impl {
 }
 
 #[cfg(target_arch = "x86_64")]
-extend_dual_affine_avx2_impl!(extend_dual_affine_avx2_fn);
+extend_dual_affine_avx2_impl!(extend_dual_affine_avx2_fn, "avx2");
+#[cfg(loongarch_simd)]
+extend_dual_affine_avx2_impl!(extend_dual_affine_lasx_fn, "lasx");
 
 // ============================================================================
 // AVX512 Implementation - Dual-Affine Alignment

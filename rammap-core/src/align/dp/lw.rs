@@ -6,6 +6,9 @@ use core::arch::aarch64::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
+#[cfg(loongarch_simd)]
+use crate::align::loongarch::*;
+
 #[cfg(target_arch = "wasm32")]
 use super::common::simd_compat::*;
 
@@ -98,13 +101,23 @@ pub fn lightweight_align_i16(qp: &mut LightweightProfile, target_len: i32, targe
     unsafe { lightweight_align_i16_wasm(qp, target_len, target, gap_open, gap_extend) }
 }
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "wasm32")))]
+#[cfg(loongarch_simd)]
+pub fn lightweight_align_i16(qp: &mut LightweightProfile, target_len: i32, target: &[u8], gap_open: i32, gap_extend: i32) -> (i32, i32, i32) {
+    if !super::use_lsx() {
+        return lightweight_align_i16_scalar(qp, target_len, target, gap_open, gap_extend);
+    }
+    unsafe { lightweight_align_i16_sse2(qp, target_len, target, gap_open, gap_extend) }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "wasm32", loongarch_simd)))]
 pub fn lightweight_align_i16(qp: &mut LightweightProfile, target_len: i32, target: &[u8], gap_open: i32, gap_extend: i32) -> (i32, i32, i32) {
     lightweight_align_i16_scalar(qp, target_len, target, gap_open, gap_extend)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
+/// SSE2 kernel; also instantiated with LSX through `align::loongarch`.
+#[cfg(any(target_arch = "x86_64", loongarch_simd))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+#[cfg_attr(loongarch_simd, target_feature(enable = "lsx"))]
 unsafe fn lightweight_align_i16_sse2(qp: &mut LightweightProfile, target_len: i32, target: &[u8], gap_open: i32, gap_extend: i32) -> (i32, i32, i32) { unsafe {
     let slen = qp.segment_len;
     let mut gmax: i32 = 0;
@@ -534,7 +547,9 @@ pub fn global_align(
     // Gotoh scalar NW is the fallback for non-SIMD architectures.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "wasm32"))]
     let has_simd = !*crate::align::env_flags::FORCE_SCALAR;
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "wasm32")))]
+    #[cfg(loongarch_simd)]
+    let has_simd = super::use_lsx();
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "wasm32", loongarch_simd)))]
     let has_simd = false;
 
     if has_simd {

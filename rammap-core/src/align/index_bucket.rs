@@ -277,6 +277,14 @@ impl BucketHashLookup {
     }
 }
 
+/// Prefetch `ptr` into L1 for reading. `preld` is a hint and never faults, so any address
+/// is fine. Inline asm rather than the intrinsic, which needs Rust 1.101.
+#[cfg(target_arch = "loongarch64")]
+#[inline(always)]
+fn prefetch_read_loongarch(ptr: *const u8) {
+    unsafe { std::arch::asm!("preld 0, {}, 0", in(reg) ptr, options(readonly, nostack, preserves_flags)) }
+}
+
 impl BucketHashLookup {
     /// Prefetch the bucket for a hash value into L1 cache.
     /// Call this 5-10 iterations ahead of the actual lookup.
@@ -295,6 +303,8 @@ impl BucketHashLookup {
                 let bucket_ptr = &self.buckets[bi] as *const _ as *const u8;
                 std::arch::x86_64::_mm_prefetch(bucket_ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
             }
+            #[cfg(target_arch = "loongarch64")]
+            prefetch_read_loongarch(&raw const self.buckets[bi] as *const u8);
         }
     }
 
@@ -307,7 +317,9 @@ impl BucketHashLookup {
                 let ptr = self.positions.as_ptr().add(offset) as *const u8;
                 #[cfg(target_arch = "x86_64")]
                 std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
-                #[cfg(not(target_arch = "x86_64"))]
+                #[cfg(target_arch = "loongarch64")]
+                prefetch_read_loongarch(ptr);
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "loongarch64")))]
                 { let _ = ptr; }
             }
         }

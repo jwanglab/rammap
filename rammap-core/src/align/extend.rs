@@ -153,7 +153,6 @@ fn align_short_read_rna(
     true
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "wasm32"))]
 /// Encode a single ASCII base to nt4.
 #[inline]
 pub fn encode_nt4_byte(b: u8) -> u8 {
