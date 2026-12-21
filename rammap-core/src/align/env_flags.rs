@@ -18,6 +18,8 @@ pub static FORCE_SSE: LazyLock<bool> = LazyLock::new(|| flag("RAMMAP_FORCE_SSE")
 pub static FORCE_AVX2: LazyLock<bool> = LazyLock::new(|| flag("RAMMAP_FORCE_AVX2"));
 #[cfg(target_arch = "x86_64")]
 pub static FORCE_AVX512: LazyLock<bool> = LazyLock::new(|| flag("RAMMAP_FORCE_AVX512"));
+#[cfg(loongarch_simd)]
+pub static FORCE_LSX: LazyLock<bool> = LazyLock::new(|| flag("RAMMAP_FORCE_LSX"));
 // wasm always uses the wasm chain kernel, so gate it out there to avoid a dead-code warning
 #[cfg(not(target_arch = "wasm32"))]
 pub static FORCE_SCALAR_CHAIN: LazyLock<bool> = LazyLock::new(|| flag("RAMMAP_FORCE_SCALAR_CHAIN"));

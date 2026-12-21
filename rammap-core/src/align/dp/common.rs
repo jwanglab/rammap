@@ -747,7 +747,7 @@ pub(super) unsafe fn traceback_dual_affine(
 /// # Safety
 /// p_ptr, band_offset_ptr, band_offset_end_ptr must point to valid memory
 /// from the DP traceback allocation.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "wasm32"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "wasm32", loongarch_simd))]
 #[inline(always)]
 pub(super) unsafe fn traceback_single_affine(
     result: &mut DpResult,

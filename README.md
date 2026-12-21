@@ -3,7 +3,7 @@
 A pure-Rust extensible sequence aligner and mapper mirroring the interface and producing identical output to [minimap2](https://github.com/lh3/minimap2).
 
 Supports all minimap2 presets (map-ont, map-hifi, sr, splice, asm, ava) with full CIGAR, CS/MD tags, SAM, and PAF output. SIMD-optimized DP kernels
-(NEON, SSE2, SSE4.1, AVX2, AVX512BW, WASM v128) with scalar memory safe fallback.
+(NEON, SSE2, SSE4.1, AVX2, AVX512BW, LSX, LASX, WASM v128) with scalar memory safe fallback.
 
 ## Quick Start (CLI)
 
@@ -213,7 +213,8 @@ let scoring = DpScoring {
 let result = dp_align(&query, &target, &scoring, -1);
 ```
 
-The DP engine automatically selects the best SIMD backend (AVX512 > AVX2 > SSE4.1 > SSE2 > NEON > WASM > scalar).
+The DP engine automatically selects the best SIMD backend (AVX512 > AVX2 > SSE4.1 > SSE2 > NEON > LASX > LSX > WASM > scalar).
+On LoongArch the LSX/LASX kernels need Rust 1.101 or newer; older compilers build the scalar kernels.
 
 ## Building
 

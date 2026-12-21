@@ -265,6 +265,21 @@ pub fn chain_anchors(
         }
     }
 
+    #[cfg(loongarch_simd)]
+    {
+        let force_scalar = *crate::align::env_flags::FORCE_SCALAR_CHAIN;
+        if !force_scalar && crate::align::dp::use_lasx() {
+            return unsafe {
+                super::chain_simd::chain_anchors_lasx(opt, max_dist_x, max_dist_y, a, ctx)
+            };
+        }
+        if !force_scalar && crate::align::dp::use_lsx() {
+            return unsafe {
+                super::chain_simd::chain_anchors_lsx(opt, max_dist_x, max_dist_y, a, ctx)
+            };
+        }
+    }
+
     #[cfg(target_arch = "wasm32")]
     {
         return unsafe {
